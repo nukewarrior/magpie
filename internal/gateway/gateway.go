@@ -9558,6 +9558,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// a member of Codex's passthrough the upstream turned away before
 	// (passthrough_refused.go)
 	body = s.withoutRefusedPassthrough(p.ID, proto, body)
+	// a conversation that already ends with Codex's browser-complete
+	// marker has had its one continuation, so a reply holding only the
+	// marker again ends the turn instead of looping (#9868)
+	continued := proto == provider.Responses && responsesBodyEndBrowserComplete(body)
 	// a conversation the client ended with the assistant's message, to a
 	// model that took no prefill before, is asked with a user turn after
 	// it (prefill.go, #1447)
@@ -10406,7 +10410,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 	// goes last, as it holds events back
 	var phases *phaseTidy
 	if proto == provider.Responses {
-		phases = &phaseTidy{sse: sse}
+		phases = &phaseTidy{sse: sse, continued: continued}
 	}
 	// each item keeps the id it was added with (itemids.go): Copilot gives
 	// it another in every event
@@ -13578,7 +13582,7 @@ func makeEncoder(proto provider.Protocol, w *sseWriter, r *Request) streamEncode
 	case provider.Chat:
 		return &chatEncoder{w: w, model: model}
 	case provider.Responses:
-		return &responsesEncoder{w: w, model: model, named: r.Namespaced}
+		return &responsesEncoder{w: w, model: model, named: r.Namespaced, continued: messagesEndBrowserComplete(r.Messages)}
 	case provider.Gemini:
 		return &geminiEncoder{w: w, model: model}
 	}
@@ -13601,7 +13605,7 @@ func render(proto provider.Protocol, res Result, r *Request) []byte {
 	case provider.Chat:
 		return renderChat(res, model)
 	case provider.Responses:
-		return renderResponses(res, model, r.Namespaced)
+		return renderResponsesFor(res, model, r.Namespaced, messagesEndBrowserComplete(r.Messages))
 	case provider.Gemini:
 		if r.hideThoughts {
 			res.Parts = slices.DeleteFunc(slices.Clone(res.Parts), func(p Part) bool { return p.Kind == Thinking })

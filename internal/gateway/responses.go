@@ -2607,6 +2607,10 @@ type responsesEncoder struct {
 	output []any
 	col    collector
 	named  map[string]nsTool // the request's namespaced tools
+	// continued is whether the conversation already ends with a
+	// browser-complete marker: a reply holding only the marker again
+	// ends the turn instead of looping (#9868)
+	continued bool
 	// call is the open function_call item's id and name, kept here: the
 	// collector's last part isn't it once a hidden thinking block (signed
 	// with no text, or redacted) has come after the call (#1786)
@@ -3052,7 +3056,14 @@ func (e *responsesEncoder) finish() {
 		extra["incomplete_details"] = map[string]any{"reason": reason}
 	}
 	if status == "completed" {
-		e.release(phaseFinal)
+		if isBrowserCompleteMessage(e.heldMsg) {
+			e.release(phaseCommentary)
+			if !e.continued {
+				extra["end_turn"] = false
+			}
+		} else {
+			e.release(phaseFinal)
+		}
 	}
 	e.release("")
 	for range res.Usage.searches - e.searches {
@@ -3083,6 +3094,12 @@ func responsesSearchItem(query string, hits []Hit) map[string]any {
 
 // renderResponses is the non-streaming reply.
 func renderResponses(res Result, model string, named map[string]nsTool) []byte {
+	return renderResponsesFor(res, model, named, false)
+}
+
+// renderResponsesFor is renderResponses, continued when the conversation
+// already ends with a browser-complete marker (#9868).
+func renderResponsesFor(res Result, model string, named map[string]nsTool, continued bool) []byte {
 	output := []any{}
 	already := 0
 	for _, p := range res.Parts {
@@ -3155,9 +3172,13 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 		status, incomplete = "incomplete", map[string]any{"reason": "content_filter"}
 	}
 	phaseOutput(output, status == "completed")
-	b, _ := json.Marshal(map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": status,
+	response := map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": status,
 		"model": model, "output": output, "usage": res.Usage.responses(), "incomplete_details": incomplete,
-		"parallel_tool_calls": true, "tool_choice": "auto", "tools": []any{}, "error": nil})
+		"parallel_tool_calls": true, "tool_choice": "auto", "tools": []any{}, "error": nil}
+	if status == "completed" && browserCompleteEnd(output) && !continued {
+		response["end_turn"] = false
+	}
+	b, _ := json.Marshal(response)
 	return b
 }
 

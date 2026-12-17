@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/tidwall/gjson"
@@ -27,6 +28,184 @@ const (
 	phaseCommentary = "commentary"
 	phaseFinal      = "final_answer"
 )
+
+// Codex's browser tool ends its browser activity with this control marker,
+// a standalone commentary message before the answer. A model can stop
+// after the marker and leave no answer at all; Codex would take a last
+// message as the final answer and end the turn unless it is told the turn
+// continues. Keep the marker commentary and set end_turn false so Codex
+// asks for the answer instead (#9868).
+const browserCompletePrefix = "::browser-complete{"
+
+func isBrowserCompleteText(text string) bool {
+	text = strings.TrimSpace(text)
+	return strings.HasPrefix(text, browserCompletePrefix) &&
+		strings.HasSuffix(text, "}") &&
+		strings.Count(text, browserCompletePrefix) == 1
+}
+
+func isBrowserCompleteMessage(m map[string]any) bool {
+	if m == nil || m["type"] != "message" {
+		return false
+	}
+	if role, _ := m["role"].(string); role != "" && role != "assistant" {
+		return false
+	}
+	if text, ok := m["content"].(string); ok {
+		return isBrowserCompleteText(text)
+	}
+	var one, many string
+	n := 0
+	add := func(value string) {
+		if value == "" {
+			return
+		}
+		n++
+		switch n {
+		case 1:
+			one = value
+		case 2:
+			many = one + value
+		default:
+			many += value
+		}
+	}
+	writePart := func(part map[string]any) {
+		if part == nil {
+			return
+		}
+		typ, _ := part["type"].(string)
+		if typ != "output_text" && typ != "text" {
+			return
+		}
+		value, _ := part["text"].(string)
+		add(value)
+	}
+	switch content := m["content"].(type) {
+	case []any:
+		for _, part := range content {
+			if p, ok := part.(map[string]any); ok {
+				writePart(p)
+			}
+		}
+	case []map[string]any:
+		for _, part := range content {
+			writePart(part)
+		}
+	}
+	if n == 1 {
+		return isBrowserCompleteText(one)
+	}
+	return n > 1 && isBrowserCompleteText(many)
+}
+
+// browserCompleteEnd reports whether output's last non-reasoning item is
+// Codex's browser-complete marker, leaving no final answer after it.
+func browserCompleteEnd(output []any) bool {
+	for i := len(output) - 1; i >= 0; i-- {
+		m, _ := output[i].(map[string]any)
+		if m == nil || m["type"] == "reasoning" {
+			continue
+		}
+		return isBrowserCompleteMessage(m)
+	}
+	return false
+}
+
+func browserCompleteContentGJSON(content gjson.Result) bool {
+	if content.Type == gjson.String {
+		return isBrowserCompleteText(content.String())
+	}
+	var text strings.Builder
+	content.ForEach(func(_, part gjson.Result) bool {
+		if typ := part.Get("type").String(); typ == "output_text" || typ == "text" {
+			text.WriteString(part.Get("text").String())
+		}
+		return true
+	})
+	return isBrowserCompleteText(text.String())
+}
+
+func browserCompleteItemGJSON(it gjson.Result) bool {
+	if it.Get("type").String() != "message" {
+		return false
+	}
+	if role := it.Get("role").String(); role != "" && role != "assistant" {
+		return false
+	}
+	return browserCompleteContentGJSON(it.Get("content"))
+}
+
+// browserCompleteEndGJSON reports whether a reply's last non-reasoning
+// output item is the browser-complete marker, leaving no final answer.
+func browserCompleteEndGJSON(output gjson.Result) bool {
+	if !output.IsArray() {
+		return false
+	}
+	var last gjson.Result
+	output.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").String() != "reasoning" {
+			last = item
+		}
+		return true
+	})
+	return last.Exists() && browserCompleteItemGJSON(last)
+}
+
+// responsesBodyEndBrowserComplete reports whether a Responses request's
+// input ends with the browser-complete marker as the assistant's last
+// item. Codex has already asked once more after such a marker, so a reply
+// holding only the marker must end the turn instead of looping (#9868).
+func responsesBodyEndBrowserComplete(body []byte) bool {
+	if !bytes.Contains(body, []byte(browserCompletePrefix)) {
+		return false
+	}
+	input := getIn(body, "input")
+	if !input.IsArray() {
+		return false
+	}
+	var last gjson.Result
+	input.ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").String() != "reasoning" {
+			last = item
+		}
+		return true
+	})
+	if !last.Exists() {
+		return false
+	}
+	if typ := last.Get("type").String(); typ != "" && typ != "message" {
+		return false
+	}
+	if last.Get("role").String() != "assistant" {
+		return false
+	}
+	return browserCompleteContentGJSON(last.Get("content"))
+}
+
+// messagesEndBrowserComplete is responsesBodyEndBrowserComplete for a
+// parsed request's messages: mergeTurns can put reasoning or earlier
+// messages of the same assistant turn before the marker.
+func messagesEndBrowserComplete(msgs []Message) bool {
+	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "assistant" {
+		return false
+	}
+	parts := msgs[len(msgs)-1].Parts
+	for i := len(parts) - 1; i >= 0; i-- {
+		switch parts[i].Kind {
+		case Thinking:
+			continue
+		case Text:
+			if strings.TrimSpace(parts[i].Text) == "" {
+				continue
+			}
+			return isBrowserCompleteText(parts[i].Text)
+		default:
+			return false
+		}
+	}
+	return false
+}
 
 // heldMost is how many events may wait behind a message whose phase isn't
 // known yet; past it they go on, and the message without a phase.
@@ -80,6 +259,16 @@ func phaseOutput(output []any, done bool) bool {
 	changed := false
 	for i, it := range output {
 		m, _ := it.(map[string]any)
+		if m == nil {
+			continue
+		}
+		if isBrowserCompleteMessage(m) {
+			if m["phase"] != phaseCommentary {
+				m["phase"] = phaseCommentary
+				changed = true
+			}
+			continue
+		}
 		if !unphased(m) {
 			continue
 		}
@@ -106,9 +295,13 @@ func phaseOutput(output []any, done bool) bool {
 // call while its message still streams, and ends the call first), so a
 // message is commentary at once when an item after it was added already.
 type phaseTidy struct {
-	sse  bool
-	buf  stageBuf // a stream's part of an event, or a whole reply
-	held [][]byte // events waiting on the first's message's phase
+	sse bool
+	// continued: the request already ends with a browser-complete marker,
+	// so a reply holding only the marker again must not ask for another
+	// continuation (#9868)
+	continued bool
+	buf       stageBuf // a stream's part of an event, or a whole reply
+	held      [][]byte // events waiting on the first's message's phase
 	// heldAt is where the held message is in the reply
 	heldAt place
 	// added is every item added so far that isn't reasoning, in order
@@ -434,7 +627,7 @@ func nextLine(b []byte) []byte {
 func (t *phaseTidy) flush() []byte {
 	b := t.buf.take()
 	if !t.sse {
-		if out, ok := phaseWhole(b); ok {
+		if out, ok := phaseWhole(b, t.continued); ok {
 			return out
 		}
 		return b
@@ -498,6 +691,23 @@ func (t *phaseTidy) event(ev []byte) []byte {
 	typ := topGet(data, "type").String()
 	if nb, ok := annotatedEvent(typ, data); ok {
 		ev, data = withData(ev, nb), nb
+	}
+	// A browser-complete marker is commentary whatever phase the upstream
+	// gave it, and is known at once rather than waiting for the next item
+	// (#9868).
+	if typ == "response.output_item.done" && bytes.Contains(data, []byte(browserCompletePrefix)) {
+		it := topView(data, "item")
+		if browserCompleteItemGJSON(it) {
+			if it.Get("phase").String() != phaseCommentary {
+				if nb, ok := phasedEvent(data, phaseCommentary); ok {
+					ev = withData(ev, nb)
+				}
+			}
+			if t.held != nil {
+				return append(t.release(phaseCommentary), ev...)
+			}
+			return ev
+		}
 	}
 	if t.held != nil {
 		switch typ {
@@ -586,7 +796,9 @@ func (t *phaseTidy) release(phase string) []byte {
 // ended is the reply's last event, its output's messages given their phase
 // as the stream gave them.
 func (t *phaseTidy) ended(ev, data []byte, done bool) []byte {
-	if output := topGet(data, "response").Get("output"); !anyUnphased(output) && !anyBareText(output) {
+	output := topGet(data, "response").Get("output")
+	if !anyUnphased(output) && !anyBareText(output) &&
+		!(done && bytes.Contains(data, []byte(browserCompletePrefix)) && browserCompleteEndGJSON(output)) {
 		return ev
 	}
 	var e map[string]any
@@ -596,6 +808,10 @@ func (t *phaseTidy) ended(ev, data []byte, done bool) []byte {
 	res, _ := e["response"].(map[string]any)
 	out, _ := res["output"].([]any)
 	phased := phaseOutput(out, done)
+	if done && browserCompleteEnd(out) && !t.continued {
+		res["end_turn"] = false
+		phased = true
+	}
 	if !annotateOutput(out) && !phased {
 		return ev
 	}
@@ -613,7 +829,10 @@ func phasedEvent(data []byte, phase string) ([]byte, bool) {
 		return nil, false
 	}
 	it, _ := e["item"].(map[string]any)
-	if !unphased(it) {
+	if it == nil || it["type"] != "message" {
+		return nil, false
+	}
+	if role, _ := it["role"].(string); role != "" && role != "assistant" {
 		return nil, false
 	}
 	it["phase"] = phase
@@ -623,13 +842,18 @@ func phasedEvent(data []byte, phase string) ([]byte, bool) {
 
 // phaseWhole is a whole Responses reply with its messages' phases and
 // their parts' annotations.
-func phaseWhole(b []byte) ([]byte, bool) {
+func phaseWhole(b []byte, continued bool) ([]byte, bool) {
 	var res map[string]any
 	if decodeNumbers(b, &res) != nil || res == nil || res["object"] != "response" {
 		return nil, false
 	}
 	out, _ := res["output"].([]any)
-	phased := phaseOutput(out, res["status"] == "completed")
+	done := res["status"] == "completed"
+	phased := phaseOutput(out, done)
+	if done && browserCompleteEnd(out) && !continued {
+		res["end_turn"] = false
+		phased = true
+	}
 	if !annotateOutput(out) && !phased {
 		return nil, false
 	}
